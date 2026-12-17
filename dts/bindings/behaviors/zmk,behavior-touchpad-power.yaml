@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+description: |
+  Switches the Synaptics PS/2 touchpad on or off.
+  Parameter: TPAD_ON, TPAD_OFF or TPAD_TOGGLE (dt-bindings/zmk/touchpad_power.h).
+
+compatible: "zmk,behavior-touchpad-power"
+
+include: one_param.yaml

@@ -30,6 +30,10 @@ check "packet loss is flagged" "queue overflow flagged: 1" out0.txt
 check "no cursor jump after packet loss" "after the loss: 0 (must be 0)" out0.txt
 check "contacts are paired by the best total distance" "point at 2090 -> id0 (must be 0), point at 2200 -> id1" out0.txt
 check "second contact keeps its id when the first finger leaves" "id0 up  .*\[id1 DOWN" out0.txt
+check "switching off: F5, sleep mode, held button released" "off: F5 sent=1, mode=0xCD, is_off=1, left button held before=1 after=0" out0.txt
+check "switching off under a finger makes no tap click" "left clicks made by switching off under a finger: 0" out0.txt
+check "switching on: mode, second finger, reporting" "on: mode=0xC5 agm_arg=0x03 reporting=1 running=1 is_off=0" out0.txt
+check "the host sleeping does not change the user's choice" "host asleep: want_off=1, user enabled=1" out0.txt
 
 echo "== gesture logic, PTP frames on every second-finger packet: on"
 $CC $FLAGS -DAGMFRAMES=1 -o harness1 harness.c

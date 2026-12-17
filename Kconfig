@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: MIT
 
 DT_COMPAT_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2 := zmk,input-touchpad-synaptics-ps2
+DT_COMPAT_ZMK_BEHAVIOR_TOUCHPAD_POWER := zmk,behavior-touchpad-power
+
+config ZMK_BEHAVIOR_TOUCHPAD_POWER
+	bool
+	default $(dt_compat_enabled,$(DT_COMPAT_ZMK_BEHAVIOR_TOUCHPAD_POWER))
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2
 
 config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2
 	bool
@@ -134,13 +140,28 @@ config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY_STALL_MS
 	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY
 	default 300
 
-config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PAUSE_WHEN_USB_SUSPENDED
-	bool "Do not poll the pad while the USB host is suspended"
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_OFF_WHILE_HOST_ASLEEP
+	bool "Switch the pad off while the USB host is suspended"
 	depends on ZMK_USB
+	default y
+	help
+	  A touch then cannot wake the computer, and the pad sleeps. It is switched on again when
+	  the host wakes up. Turn off to let a touch wake the host.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_SLEEP_WHEN_OFF
+	bool "Put the pad into its sleep mode while it is switched off"
+	default y
+	help
+	  Synaptics pads with the "sleep" capability stop scanning when bit 3 of the mode byte is set;
+	  switching on sets the mode again (about 0.1 s). Without the capability, or with this off,
+	  only reporting is disabled.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_OFF_HOLDS_RESET
+	bool "Hold the pad in reset (RST active) while it is switched off"
 	default n
 	help
-	  Saves power while the host sleeps, but then the touchpad cannot wake the host. Do not use it
-	  if the device is also used over Bluetooth.
+	  The least power, but switching on needs the whole start-up (about 2.5 s: the reset pulse,
+	  the self-test and the queries).
 
 config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_TYPING_GUARD
 	bool "Mark touches that start right after a key press as palm also in PTP mode"
@@ -218,8 +239,8 @@ config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_LOG_INTERVAL_MS
 	int "How often finger coordinates are logged while the pad is touched (ms, 0 = every packet)"
 	default 200
 	help
-	  Every log line interrupts the polled reading for a moment and can damage a packet, so keep
-	  this high (200 or more) while only looking at the log.
+	  With the polled receiver (no "pio" in the devicetree) every log line interrupts the reading
+	  for a moment and can damage a packet, so keep this high (200 or more) there.
 
 config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_X_MIN
 	int "Left edge of the touch area (pad units)"

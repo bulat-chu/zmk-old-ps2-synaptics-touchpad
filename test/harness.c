@@ -9,6 +9,7 @@
 #define CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PALM_PACKETS 4
 #define CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP 1
 #define CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY 1
+#define CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_SLEEP_WHEN_OFF 1
 #define CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY_STALL_MS 300
 #define CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_THIRD_FINGER_ON_PACKETS 6
 #define CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_THIRD_FINGER_OFF_PACKETS 3
@@ -60,10 +61,14 @@ int k_work_cancel_delayable(struct k_work_delayable *w) { return 0; }
 static uint32_t fake_ms;
 static long ev_x, ev_y, ev_w, ev_hw; static int ev_n;
 int input_report_rel(const struct device *dev, uint16_t code, int32_t v, bool sync, int to) { if (code == INPUT_REL_X) ev_x += v; else if (code == INPUT_REL_Y) ev_y += v; else if (code == INPUT_REL_WHEEL) ev_w += v; else ev_hw += v; ev_n++; return 0; }
-int input_report_key(const struct device *dev, uint16_t code, int32_t v, bool sync, int to) { printf("   [EVENT key %s %s]\n", code==INPUT_BTN_0?"BTN_LEFT":code==INPUT_BTN_1?"BTN_RIGHT":"BTN_MIDDLE", v?"press":"release"); return 0; }
+static int btn_left_down, btn_left_presses;
+int input_report_key(const struct device *dev, uint16_t code, int32_t v, bool sync, int to) { if (code == INPUT_BTN_0) { btn_left_down = v; btn_left_presses += v; } printf("   [EVENT key %s %s]\n", code==INPUT_BTN_0?"BTN_LEFT":code==INPUT_BTN_1?"BTN_RIGHT":"BTN_MIDDLE", v?"press":"release"); return 0; }
 uint32_t k_uptime_get_32(void) { return fake_ms; }
 int k_msleep(int x) { return 0; }
 int k_sleep(int x) { return 0; }
+int k_sem_take(struct k_sem *s, int t) { if (s->c > 0) { s->c--; return 0; } return -EAGAIN; }
+void k_sem_give(struct k_sem *s) { if (s->c < 1) s->c++; }
+void k_sem_reset(struct k_sem *s) { s->c = 0; }
 void k_msgq_init(struct k_msgq *q, char *buf, size_t sz, int cap) { q->buf=(uint8_t*)buf; q->sz=sz; q->cap=cap; q->head=q->cnt=0; }
 int k_msgq_put(struct k_msgq *q, const void *d, int to) { if (q->cnt==q->cap) return -ENOMSG; memcpy(q->buf + ((q->head+q->cnt)%q->cap)*q->sz, d, q->sz); q->cnt++; return 0; }
 int k_msgq_get(struct k_msgq *q, void *d, int to) { if (!q->cnt) return -ENOMSG; memcpy(d, q->buf + q->head*q->sz, q->sz); q->head=(q->head+1)%q->cap; q->cnt--; return 0; }
@@ -76,7 +81,7 @@ static uint8_t rxq[64]; static int rxn, rxh;
 static void push(uint8_t b) { rxq[(rxh + rxn++) % 64] = b; }
 static int st_nres, st_wait_param; static uint8_t st_arg; static uint8_t last_cmd;
 static uint8_t last_mode = 0xff, last_agm_arg = 0xff; static char seq[256]; static int seq_n;
-static int reporting; static int fail_first_e6 = 1;
+static int reporting, f5_count; static int fail_first_e6 = 1;
 int tp_read(const struct tpad_data *d, uint8_t *out, uint32_t timeout_ms) { if (!rxn) return -ETIMEDOUT; *out = rxq[rxh]; rxh = (rxh + 1) % 64; rxn--; return 0; }
 static void answer(uint8_t q) {
     static const uint8_t ident[3] = {0x04,0x47,0x17}, model[3]={0x01,0xe0,0xb1}, caps[3]={0xd0,0x47,0xb1},
@@ -103,6 +108,7 @@ int tp_write(const struct tpad_data *d, uint8_t v) {
     case 0xE8: st_wait_param = 1; break;
     case 0xE9: if (st_nres == 4) answer(st_arg); st_nres = 0; break;
     case 0xF3: st_wait_param = 1; break;
+    case 0xF5: reporting = 0; f5_count++; seq_n += snprintf(seq + seq_n, sizeof seq - seq_n, "F5; "); break;
     case 0xF4: reporting = 1; seq_n += snprintf(seq + seq_n, sizeof seq - seq_n, "F4; "); break;
     case 0xFF: push(0xAA); push(0x00); break;
     }
@@ -363,6 +369,32 @@ int main(int argc, char **argv) {
           printf("   matching: point at 2090 -> id%d (must be 0), point at 2200 -> id%d (must be 1)\n",
                  nframes ? frames[nframes-1].contact[0].id : -1, nframes ? frames[nframes-1].contact[1].id : -1);
           ptp_on = false; SEND(0,0,0,4,215100); SEND(0,0,0,4,215112); SEND(0,0,0,4,215124); SEND(0,0,0,4,215136); }
+        printf("--- on / off\n");
+        { tpad_data.running = true;
+          SEND(3000,3000,120,4,216000); SEND(3000,3000,120,4,216012);
+          uint8_t pk[6] = {0x91, 0x0b, 120, 0xc0, 0xb8, 0xb8};   /* finger on the pad, left button held */
+          fake_ms = 216024; for (int j = 0; j < 6; j++) tpad_rx_byte(&tpad_data, pk[j]);
+          struct tpad_pkt k; while (k_msgq_get(&tpad_data.pkt_q,&k,0)==0) tpad_handle_packet(&tpad_data,&k);
+          int held = btn_left_down;
+          seq_n = 0; seq[0] = 0; f5_count = 0; last_mode = 0xff;
+          int presses0 = btn_left_presses;
+          zmk_touchpad_set_enabled(false);
+          printf("   wish recorded: enabled=%d want_off=%d (must be 0 1)\n", zmk_touchpad_is_enabled(), tpad_want_off());
+          fake_ms = 216100; tpad_power_off(&tpad_data);
+          while (k_msgq_get(&tpad_data.pkt_q,&k,0)==0) tpad_handle_packet(&tpad_data,&k);
+          printf("   off: F5 sent=%d, mode=0x%02X, is_off=%d, left button held before=%d after=%d (must be 1 0xCD 1 1 0)\n",
+                 f5_count, last_mode, tpad_data.is_off, held, btn_left_down);
+          printf("   SEQ: %s\n", seq);
+          printf("   left clicks made by switching off under a finger: %d (must be 0)\n", btn_left_presses - presses0);
+          seq_n = 0; seq[0] = 0; last_mode = 0xff; last_agm_arg = 0xff;
+          zmk_touchpad_toggle();
+          fake_ms = 217000; tpad_power_on(&tpad_data);
+          printf("   on: mode=0x%02X agm_arg=0x%02X reporting=%d running=%d is_off=%d (must be 0xC5 0x03 1 1 0)\n",
+                 last_mode, last_agm_arg, reporting, tpad_data.running, tpad_data.is_off);
+          printf("   SEQ: %s\n", seq);
+          zmk_touchpad_set_host_asleep(true);
+          printf("   host asleep: want_off=%d, user enabled=%d (must be 1 1)\n", tpad_want_off(), zmk_touchpad_is_enabled());
+          zmk_touchpad_set_host_asleep(false); }
         printf("--- end scenarios\n");
     }
 

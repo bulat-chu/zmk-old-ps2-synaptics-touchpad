@@ -22,6 +22,15 @@ properties:
       GPIO connected to the RST pin of the touchpad. The reset is performed by making the pin
       active for 600 ms, so describe the real polarity (this pad: GPIO_ACTIVE_LOW).
 
+  pio:
+    type: phandle
+    description: |
+      PIO block (RP2040 / RP2350) that receives the pad's bytes, e.g. <&pio0>; set
+      status = "okay" on that node. A state machine samples DATA at the falling edges of CLK, so no
+      interrupts are locked while receiving. Without it the CPU polls the clock (any chip), which
+      locks interrupts for about 1 ms per byte. CLK and DATA must both be in GPIO 0..31 or both in
+      16..47; the PIO block should not be shared with programs that need another GPIO window.
+
   x-min:
     type: int
     description: Left edge of the active area in pad units (default: CONFIG_..._X_MIN).

@@ -1,7 +1,8 @@
 /*
- * Synaptics PS/2 touchpad (ThinkPad X201), step 1: bring the pad up and log finger coordinates.
+ * Synaptics PS/2 touchpad (developed on the ThinkPad X201 pad): mouse mode with the gestures made
+ * here, and Windows Precision Touchpad mode (src/touchpad_ptp.c) where the host makes them.
  *
- * What the tests on this pad showed (see touchpad_probe.c):
+ * What the tests on this pad showed (see docs/PROTOCOL.md):
  *   - Absolute mode 0xC5 (hardware gestures off) + advanced gesture mode makes the pad send two
  *     packets in turn, about 41 times per second each:
  *       slot 1: a NEWABS packet (x, y, z, w)           first finger that touched the pad
@@ -12,12 +13,20 @@
  *   - w in the slot-1 packet: 0 = two fingers, 1 = three or more, 4..7 = one finger, others = wide
  *     contact. z == 0 or x == y == 1 means "no finger".
  *
- * The driver talks PS/2 itself (polled, see below), resets the pad, queries it, switches the mode,
- * then reads bytes in its own lowest-priority thread, cuts them into 6-byte packets with a sliding
- * re-sync and hands them to a second thread that decodes them and prints the log.
+ * The driver talks PS/2 itself (PIO or polled, see "PS/2 transfers"), resets the pad, queries it,
+ * switches the mode, then reads bytes in its own thread, cuts them into 6-byte packets with a
+ * sliding re-sync and hands them to a second thread that decodes them.
  */
 
 #define DT_DRV_COMPAT zmk_input_touchpad_synaptics_ps2
+
+#ifdef TPAD_HOST_TEST
+#define TPAD_USE_PIO 0
+#else
+#include <zephyr/devicetree.h>
+/* PIO receive when the touchpad node names a PIO block: pio = <&pio0>; */
+#define TPAD_USE_PIO DT_INST_NODE_HAS_PROP(0, pio)
+#endif
 
 #include <errno.h>
 #include <stdio.h>
@@ -39,6 +48,12 @@
 #include <zephyr/irq.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zmk/touchpad_power.h>
+
+#if TPAD_USE_PIO
+#include <zephyr/drivers/misc/pio_rpi_pico/pio_rpi_pico.h>
+#include <hardware/pio.h>
+#endif
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -67,6 +82,8 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TPAD_LAND_MAX CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_LAND_MAX_PACKETS
 #define TPAD_LIFT_DELAY CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_LIFT_DELAY_PACKETS
 #define TPAD_SPEED_PERCENT CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_SPEED_PERCENT
+#define TPAD_SLEEP_WHEN_OFF IS_ENABLED(CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_SLEEP_WHEN_OFF)
+#define TPAD_OFF_HOLDS_RESET IS_ENABLED(CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_OFF_HOLDS_RESET)
 
 /* tap, drag, palm and typing protection */
 #define TPAD_TAP_MAX_MS CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_TAP_MAX_MS
@@ -90,6 +107,8 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TPAD_BTN_MIDDLE BIT(2)
 
 #define TPAD_MODE_ABS_HIGHRATE_W_NOGESTURE 0xC5
+#define TPAD_MODE_SLEEP 0x08 /* mode byte bit 3: the pad stops scanning (capabilities bit 4) */
+#define TPAD_CAP_SLEEP BIT(4)
 #define TPAD_SAMPLE_RATE_AFTER_MODE 0x14
 #define TPAD_SAMPLE_RATE_AGM 0xC8
 
@@ -102,12 +121,17 @@ struct tpad_config {
     struct gpio_dt_spec data;
     struct gpio_dt_spec rst;
     int x_min, x_max, y_min, y_max; /* active area in pad units (devicetree, Kconfig is the default) */
+#if TPAD_USE_PIO
+    const struct device *pio_dev;
+    uint8_t clk_gpio, data_gpio; /* GPIO numbers as the PIO sees them (0..47) */
+#endif
 };
 
 struct tpad_pkt {
     uint8_t b[6];
     uint32_t ms;
-    bool gap; /* packets before this one were lost */
+    bool gap;     /* packets before this one were lost */
+    bool aborted; /* made up by the driver (off, restart): the touch ends, but it is no tap */
 };
 
 struct tpad_finger {
@@ -134,6 +158,9 @@ struct tpad_data {
     uint32_t dropped, bad_sync, skipped;
 
     bool has_middle; /* set by the init code, read by the processing thread */
+    bool has_agm;    /* advanced gesture mode: the pad reports a second finger */
+    bool has_sleep;  /* the pad has a sleep mode (used while it is switched off) */
+    bool is_off;     /* switched off (by a key or because the host sleeps); receiving thread only */
 
     /* used by the processing thread */
     struct tpad_finger f1, f2;
@@ -229,15 +256,21 @@ static inline bool tpad_ptp_active(const struct tpad_data *d) {
 
 static inline bool tpad_mouse_mode(const struct tpad_data *d) { return !tpad_ptp_active(d); }
 
+/* The button state is changed by the processing thread and by the click-release work item (system
+ * work queue): both take this (recursive) mutex. */
+static K_MUTEX_DEFINE(tpad_btn_lock);
+
 static void tpad_key(struct tpad_data *d, uint16_t code, int value) {
     if (tpad_mouse_mode(d)) {
         const uint8_t bit = code == INPUT_BTN_0 ? 1 : (code == INPUT_BTN_1 ? 2 : 4);
 
+        k_mutex_lock(&tpad_btn_lock, K_FOREVER);
         if (value) {
             d->mouse_btn_down |= bit;
         } else {
             d->mouse_btn_down &= ~bit;
         }
+        k_mutex_unlock(&tpad_btn_lock);
         input_report_key(d->dev, code, value, true, K_FOREVER);
     }
 }
@@ -248,19 +281,31 @@ static void tpad_rel(struct tpad_data *d, uint16_t code, int value, bool sync) {
     }
 }
 
-/* ---------------------------------------------------------- PS/2 transfers (polled) */
+/* ---------------------------------------------------------------- PS/2 transfers */
 
 /*
- * Why polled and not the ps2_gpio driver: in the tests ps2_gpio sampled the bits too late on this
- * pad (the ACK 0xFA was read as 0xF6, then parity errors and endless resend requests), while this
- * polled host with interrupts locked for the length of one byte worked without a single error on
- * the same pins. It needs no GPIO interrupts. The receiving thread runs at the lowest priority.
+ * Receiving (device -> host) works in one of two ways:
+ *
+ *   PIO (RP2040 / RP2350, devicetree property "pio"): a PIO state machine samples DATA at every
+ *     falling edge of CLK and pushes the 11 bits of a frame (start, 8 data, parity, stop) into its
+ *     FIFO. The CPU only collects whole bytes: no interrupts are locked, the receiving thread sleeps
+ *     between bytes, and other drivers (the TrackPoint's interrupt-driven PS/2 host, USB) are not
+ *     disturbed. The pins stay ordinary GPIOs: the state machine only reads them.
+ *
+ *   polled (any other chip): the CPU waits for the clock edges itself, with interrupts locked for
+ *     the length of one byte (about 1 ms). It was the first implementation: an interrupt-driven
+ *     PS/2 host sampled the bits too late on this pad (the ACK 0xFA was read as 0xF6). It costs idle
+ *     time and delays every other interrupt by up to a byte time.
+ *
+ * Sending (host -> device) is done by the CPU in both cases. It is only needed for commands: at
+ * start-up, after a restart and when the pad is switched on or off.
  */
 
 #ifdef TPAD_HOST_TEST
 
 int tp_read(const struct tpad_data *d, uint8_t *out, uint32_t timeout_ms);
 int tp_write(const struct tpad_data *d, uint8_t byte);
+static inline void tpad_rx_stop(const struct tpad_data *d) { ARG_UNUSED(d); }
 
 #else /* real hardware */
 
@@ -268,8 +313,11 @@ int tp_write(const struct tpad_data *d, uint8_t byte);
 #define DATA(d) (&(d)->cfg->data)
 
 static inline int rd(const struct gpio_dt_spec *s) { return gpio_pin_get_raw(s->port, s->pin); }
+/* released = input; a pull-up/-down from the devicetree flags is kept (the pad has its own pull-ups,
+ * add GPIO_PULL_UP only if the lines float without the pad) */
 static inline void pin_release(const struct gpio_dt_spec *s) {
-    gpio_pin_configure(s->port, s->pin, GPIO_INPUT);
+    gpio_pin_configure(s->port, s->pin,
+                       GPIO_INPUT | (s->dt_flags & (GPIO_PULL_UP | GPIO_PULL_DOWN)));
 }
 static inline void pin_low(const struct gpio_dt_spec *s) {
     gpio_pin_configure(s->port, s->pin, GPIO_OUTPUT_LOW);
@@ -295,7 +343,165 @@ static int wait_clk(const struct tpad_data *d, int level, uint32_t timeout_us) {
     return 0;
 }
 
-/* device -> host byte. Waits up to timeout_ms for the start bit. */
+#if TPAD_USE_PIO
+
+/*
+ * The receive program. The pins are only known at run time, so it is assembled here:
+ *
+ *   0: wait 0 gpio CLK [2]   ; falling edge; DATA is sampled ~1.5 us later (stable while CLK is low)
+ *   1: in   pins, 1          ; DATA (in_base = DATA)
+ *   2: wait 1 gpio CLK       ; rising edge   (wrap 2 -> 0)
+ *
+ * Autopush after 11 bits, shifting right: a frame ends up in bits 21..31 of the FIFO word.
+ * The state machine runs at about 2 MHz, so spikes on CLK shorter than ~0.5 us are not seen.
+ */
+#define TPAD_PIO_SM_HZ 2000000U
+#define TPAD_PIO_IDLE_US 150U    /* CLK high this long = between two frames */
+#define TPAD_PIO_IDLE_MAX_US 5000U
+
+static struct {
+    PIO pio;
+    uint sm;
+    uint offset;
+    uint16_t insn[3];
+    struct pio_program program;
+    bool ready;
+    uint32_t restarts; /* the state machine was put back in step (framing error, overflow) */
+} tpad_pio;
+
+static void tpad_pio_start(void) {
+    pio_sm_set_enabled(tpad_pio.pio, tpad_pio.sm, false);
+    pio_sm_clear_fifos(tpad_pio.pio, tpad_pio.sm);
+    pio_sm_restart(tpad_pio.pio, tpad_pio.sm);
+    pio_sm_exec(tpad_pio.pio, tpad_pio.sm, pio_encode_jmp(tpad_pio.offset));
+    tpad_pio.pio->fdebug = 1u << (PIO_FDEBUG_RXSTALL_LSB + tpad_pio.sm); /* write 1 to clear */
+    pio_sm_set_enabled(tpad_pio.pio, tpad_pio.sm, true);
+}
+
+static void tpad_pio_stop(void) { pio_sm_set_enabled(tpad_pio.pio, tpad_pio.sm, false); }
+
+/* Put the state machine back in step: wait for a pause between frames, then start it again. */
+static void tpad_pio_resync(const struct tpad_data *d) {
+    const uint32_t t0 = k_cycle_get_32();
+    uint32_t high_since = t0;
+
+    tpad_pio_stop();
+    tpad_pio.restarts++;
+    while (k_cyc_to_us_floor32(k_cycle_get_32() - t0) < TPAD_PIO_IDLE_MAX_US) {
+        const uint32_t now = k_cycle_get_32();
+
+        if (rd(CLK(d)) == 0) {
+            high_since = now;
+        } else if (k_cyc_to_us_floor32(now - high_since) >= TPAD_PIO_IDLE_US) {
+            break;
+        }
+    }
+    tpad_pio_start();
+}
+
+static int tpad_pio_setup(const struct tpad_data *d) {
+    const struct tpad_config *cfg = d->cfg;
+    const uint clk = cfg->clk_gpio;
+    const uint data = cfg->data_gpio;
+    size_t sm;
+
+    if (!device_is_ready(cfg->pio_dev)) {
+        LOG_ERR("TPAD: PIO block not ready (set status = \"okay\" on the PIO node)");
+        return -ENODEV;
+    }
+    tpad_pio.pio = pio_rpi_pico_get_pio(cfg->pio_dev);
+
+    /* A PIO block sees 32 GPIOs: 0..31, or 16..47 on the RP2350 (gpio base 16). */
+    if (clk >= 32 || data >= 32) {
+#if defined(PICO_PIO_VERSION) && PICO_PIO_VERSION > 0
+        if (clk < 16 || data < 16 || pio_set_gpio_base(tpad_pio.pio, 16) != 0) {
+            LOG_ERR("TPAD: CLK (GPIO%u) and DATA (GPIO%u) must both be in 0..31 or in 16..47",
+                    clk, data);
+            return -EINVAL;
+        }
+#else
+        LOG_ERR("TPAD: GPIO%u / GPIO%u cannot be used by this PIO", clk, data);
+        return -EINVAL;
+#endif
+    }
+
+    tpad_pio.insn[0] = pio_encode_wait_gpio(false, clk & 31) | pio_encode_delay(2);
+    tpad_pio.insn[1] = pio_encode_in(pio_pins, 1);
+    tpad_pio.insn[2] = pio_encode_wait_gpio(true, clk & 31);
+    tpad_pio.program = (struct pio_program){
+        .instructions = tpad_pio.insn,
+        .length = ARRAY_SIZE(tpad_pio.insn),
+        .origin = -1,
+    };
+    if (!pio_can_add_program(tpad_pio.pio, &tpad_pio.program)) {
+        LOG_ERR("TPAD: no room for the PS/2 program in the PIO block");
+        return -ENOMEM;
+    }
+    if (pio_rpi_pico_allocate_sm(cfg->pio_dev, &sm) != 0) {
+        LOG_ERR("TPAD: no free state machine in the PIO block");
+        return -EBUSY;
+    }
+    tpad_pio.sm = sm;
+    tpad_pio.offset = pio_add_program(tpad_pio.pio, &tpad_pio.program);
+
+    pio_sm_config c = pio_get_default_sm_config();
+
+    sm_config_set_wrap(&c, tpad_pio.offset, tpad_pio.offset + 2);
+    sm_config_set_in_pins(&c, data);
+    sm_config_set_in_shift(&c, true, true, 11);
+    sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX); /* 8 frames of room */
+    sm_config_set_clkdiv(&c, (float)sys_clock_hw_cycles_per_sec() / TPAD_PIO_SM_HZ);
+    pio_sm_init(tpad_pio.pio, tpad_pio.sm, tpad_pio.offset, &c); /* leaves it disabled */
+    tpad_pio.ready = true;
+    LOG_INF("TPAD: PS/2 receive on PIO state machine %u (CLK GPIO%u, DATA GPIO%u)", tpad_pio.sm,
+            clk, data);
+    return 0;
+}
+
+static inline void tpad_rx_stop(const struct tpad_data *d) {
+    ARG_UNUSED(d);
+    tpad_pio_stop();
+}
+static inline void tpad_rx_start(const struct tpad_data *d) {
+    ARG_UNUSED(d);
+    tpad_pio_start();
+}
+
+/* device -> host byte from the state machine. Sleeps (1 ms steps) up to timeout_ms for it. */
+static int tp_read(const struct tpad_data *d, uint8_t *out, uint32_t timeout_ms) {
+    const uint32_t start = k_uptime_get_32();
+
+    while (pio_sm_is_rx_fifo_empty(tpad_pio.pio, tpad_pio.sm)) {
+        if (tpad_pio.pio->fdebug & (1u << (PIO_FDEBUG_RXSTALL_LSB + tpad_pio.sm))) {
+            /* the FIFO was full: frames were lost and the state machine is out of step */
+            tpad_pio_resync(d);
+            return -EOVERFLOW;
+        }
+        if ((k_uptime_get_32() - start) >= timeout_ms) {
+            return -ETIMEDOUT;
+        }
+        k_msleep(1);
+    }
+
+    const uint32_t f = pio_sm_get(tpad_pio.pio, tpad_pio.sm) >> 21; /* bit 0 = start bit */
+
+    *out = (uint8_t)(f >> 1);
+    if ((f & 0x001) != 0 || (f & 0x400) == 0) {
+        tpad_pio_resync(d); /* no start or stop bit: the frame boundaries are lost */
+        return -EIO;
+    }
+    if ((__builtin_popcount((f >> 1) & 0x1ff) & 1) == 0) { /* odd parity over data + parity */
+        return -EBADMSG;
+    }
+    return 0;
+}
+
+#else /* polled receive */
+
+static inline void tpad_rx_stop(const struct tpad_data *d) { ARG_UNUSED(d); }
+static inline void tpad_rx_start(const struct tpad_data *d) { ARG_UNUSED(d); }
+
+/* device -> host byte. Waits (busy) up to timeout_ms for the start bit. */
 static int tp_read(const struct tpad_data *d, uint8_t *out, uint32_t timeout_ms) {
     if (wait_clk(d, 0, timeout_ms * 1000U)) {
         return -ETIMEDOUT;
@@ -350,8 +556,13 @@ out:
     return ret;
 }
 
+#endif /* TPAD_USE_PIO */
+
 /* host -> device byte (request-to-send, then the device clocks the byte in) */
 static int tp_write(const struct tpad_data *d, uint8_t byte) {
+    /* The receiver must not take the device's clock pulses for a frame. */
+    tpad_rx_stop(d);
+
     /* Interrupts are locked only for the short request-to-send, and again from the first
      * device clock on. The wait for that first clock (up to 15 ms) runs with interrupts on. */
     unsigned int key = irq_lock();
@@ -438,6 +649,7 @@ out:
         tpad_note_lock(lock_t0);
         irq_unlock(key);
     }
+    tpad_rx_start(d); /* ready for the answer, which starts a while after the ACK bit */
     return ret;
 }
 
@@ -622,10 +834,12 @@ static void tpad_note_key(void) {
 static void tpad_click_release(struct k_work *work) {
     struct tpad_data *d = CONTAINER_OF(k_work_delayable_from_work(work), struct tpad_data, click_work);
 
+    k_mutex_lock(&tpad_btn_lock, K_FOREVER);
     if (d->click_pending) {
         d->click_pending = false;
         tpad_key(d, d->click_btn, 0);
     }
+    k_mutex_unlock(&tpad_btn_lock);
 }
 
 /* press now, release TPAD_CLICK_MS later (the processing thread does not sleep for it) */
@@ -634,6 +848,7 @@ static void tpad_click(struct tpad_data *d, uint16_t button) {
         k_work_init_delayable(&d->click_work, tpad_click_release);
         d->click_work_ready = true;
     }
+    k_mutex_lock(&tpad_btn_lock, K_FOREVER);
     if (d->click_pending) { /* a click is still held: let it go first */
         k_work_cancel_delayable(&d->click_work);
         d->click_pending = false;
@@ -643,6 +858,7 @@ static void tpad_click(struct tpad_data *d, uint16_t button) {
     d->click_btn = button;
     d->click_pending = true;
     k_work_reschedule(&d->click_work, K_MSEC(TPAD_CLICK_MS));
+    k_mutex_unlock(&tpad_btn_lock);
 }
 
 /*
@@ -1304,6 +1520,13 @@ static void tpad_handle_packet(struct tpad_data *d, const struct tpad_pkt *pkt) 
     if (pkt->gap) {
         tpad_resync_after_loss(d);
     }
+    if (pkt->aborted) { /* the pad was switched off or restarted under a finger: no click for it */
+        d->tap_ok = false;
+        d->tap2_ok = false;
+        if (d->tap_state == TAP_WAIT) {
+            d->tap_state = TAP_IDLE; /* and no drag with the next touch */
+        }
+    }
     const int w = ((p[0] & 0x30) >> 2) | ((p[0] & 0x04) >> 1) | ((p[3] & 0x04) >> 2);
 
     if (w == 2) { /* slot 2 (advanced gesture packet) */
@@ -1441,6 +1664,37 @@ static void tpad_reset_pulse(const struct tpad_data *d) { ARG_UNUSED(d); }
 static void tpad_pins_idle(const struct tpad_data *d) { ARG_UNUSED(d); }
 #endif
 
+/* absolute mode, high rate, W mode, hardware gestures off; with sleep = true the pad stops scanning */
+static int tpad_set_mode(const struct tpad_data *d, bool sleep) {
+    const int err = tpad_sliced(d, TPAD_MODE_ABS_HIGHRATE_W_NOGESTURE | (sleep ? TPAD_MODE_SLEEP : 0));
+
+    return err ? err : tpad_set_rate(d, TPAD_SAMPLE_RATE_AFTER_MODE);
+}
+
+/* mode, advanced gesture mode (second finger), enable reporting. Also wakes the pad from sleep. */
+static int tpad_start_reporting(const struct tpad_data *d) {
+    int err = tpad_set_mode(d, false);
+
+    if (err) {
+        LOG_ERR("TPAD: could not switch to absolute mode (%d)", err);
+        return err;
+    }
+    k_msleep(30);
+
+    if (d->has_agm) {
+        err = tpad_sliced(d, 0x03);
+        err = err ? err : tpad_set_rate(d, TPAD_SAMPLE_RATE_AGM);
+        LOG_INF("TPAD: advanced gesture mode %s", err ? "FAILED" : "enabled");
+        k_msleep(30);
+    }
+
+    err = cmd_once(d, 0xF4, NULL, 0); /* enable reporting */
+    if (err) {
+        LOG_ERR("TPAD: could not enable reporting (%d)", err);
+    }
+    return err;
+}
+
 static int tpad_init_device(struct tpad_data *d) {
     uint8_t r[3];
     uint32_t cap = 0, ex0c = 0;
@@ -1488,28 +1742,14 @@ static int tpad_init_device(struct tpad_data *d) {
         }
     }
 
-    /* absolute mode, high rate, W mode, hardware gestures off */
-    err = tpad_sliced(d, TPAD_MODE_ABS_HIGHRATE_W_NOGESTURE);
-    err = err ? err : tpad_set_rate(d, TPAD_SAMPLE_RATE_AFTER_MODE);
-    if (err) {
-        LOG_ERR("TPAD: could not switch to absolute mode (%d)", err);
-        return err;
-    }
-    k_msleep(30);
-
-    /* advanced gesture mode: the second finger */
-    if (ex0c & (BIT(19) | BIT(11))) {
-        err = tpad_sliced(d, 0x03);
-        err = err ? err : tpad_set_rate(d, TPAD_SAMPLE_RATE_AGM);
-        LOG_INF("TPAD: advanced gesture mode %s", err ? "FAILED" : "enabled");
-        k_msleep(30);
-    } else {
+    d->has_agm = !!(ex0c & (BIT(19) | BIT(11)));
+    d->has_sleep = !!(cap & TPAD_CAP_SLEEP);
+    if (!d->has_agm) {
         LOG_WRN("TPAD: pad has no advanced gesture mode, only one finger will be reported");
     }
 
-    err = cmd_once(d, 0xF4, NULL, 0); /* enable reporting */
+    err = tpad_start_reporting(d);
     if (err) {
-        LOG_ERR("TPAD: could not enable reporting (%d)", err);
         return err;
     }
     LOG_INF("TPAD: running, put fingers on the pad");
@@ -1540,7 +1780,7 @@ static bool tpad_recover_due(const struct tpad_data *d, uint32_t now) {
 
 /* an "all fingers up" packet, as if the pad had sent it */
 static void tpad_inject_release(struct tpad_data *d) {
-    struct tpad_pkt up = {.b = {0x80, 0, 0, 0xC0, 0, 0}, .ms = k_uptime_get_32()};
+    struct tpad_pkt up = {.b = {0x80, 0, 0, 0xC0, 0, 0}, .ms = k_uptime_get_32(), .aborted = true};
 
     d->win_n = 0;
     atomic_set(&d->rx_touching, 0);
@@ -1551,11 +1791,6 @@ static void tpad_inject_release(struct tpad_data *d) {
     } else {
         d->gap = false;
     }
-}
-
-static void tpad_flush_after_gap(struct tpad_data *d) {
-    tp_drain(d);
-    tpad_inject_release(d);
 }
 
 static bool tpad_recover(struct tpad_data *d) {
@@ -1581,11 +1816,105 @@ static bool tpad_recover(struct tpad_data *d) {
     return ok;
 }
 
-#if IS_ENABLED(CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PAUSE_WHEN_USB_SUSPENDED) && !defined(TPAD_HOST_TEST)
-#include <zmk/usb.h>
-static bool tpad_host_asleep(void) { return zmk_usb_get_status() == USB_DC_SUSPEND; }
+/* ------------------------------------------------------------------- on / off */
+
+/*
+ * The pad is on only while the user has not switched it off (keys, zmk_touchpad_set_enabled()) and
+ * the USB host is awake. Off: reporting is disabled (F5), the pad is put into its sleep mode if it has
+ * one (or held in reset with OFF_HOLDS_RESET), the host is told that all fingers are up, and nothing
+ * is read any more, so a touch can neither move the cursor nor wake the host. On: the mode is set
+ * again (that also wakes the pad) and reporting is enabled; if the pad does not answer, it gets the
+ * full start-up. All of this runs in the receiving thread, which owns the bus.
+ */
+static atomic_t tpad_user_off;
+static atomic_t tpad_host_off;
+static K_SEM_DEFINE(tpad_power_sem, 0, 1);
+
+static bool tpad_want_off(void) { return atomic_get(&tpad_user_off) || atomic_get(&tpad_host_off); }
+
+void zmk_touchpad_set_enabled(bool on) {
+    if (atomic_set(&tpad_user_off, !on) != !on) {
+        LOG_INF("TPAD: switched %s", on ? "on" : "off");
+    }
+    k_sem_give(&tpad_power_sem);
+}
+
+bool zmk_touchpad_is_enabled(void) { return !atomic_get(&tpad_user_off); }
+
+void zmk_touchpad_toggle(void) { zmk_touchpad_set_enabled(!zmk_touchpad_is_enabled()); }
+
+void zmk_touchpad_set_host_asleep(bool asleep) {
+    atomic_set(&tpad_host_off, asleep);
+    k_sem_give(&tpad_power_sem);
+}
+
+#ifndef TPAD_HOST_TEST
+static void tpad_hold_reset(const struct tpad_data *d) {
+    gpio_pin_configure_dt(&d->cfg->rst, GPIO_OUTPUT_ACTIVE);
+}
 #else
-static bool tpad_host_asleep(void) { return false; }
+static void tpad_hold_reset(const struct tpad_data *d) { ARG_UNUSED(d); }
+#endif
+
+static void tpad_power_off(struct tpad_data *d) {
+    int err = 0;
+
+    if (d->running) {
+        err = -EIO;
+        for (int i = 0; i < 3 && err; i++) {
+            if (i) {
+                tp_drain(d); /* a packet may have been on the way */
+            }
+            err = cmd_once(d, 0xF5, NULL, 0); /* disable reporting */
+        }
+        if (!err && TPAD_SLEEP_WHEN_OFF && !TPAD_OFF_HOLDS_RESET && d->has_sleep) {
+            err = tpad_set_mode(d, true);
+        }
+        if (err) {
+            LOG_WRN("TPAD: the pad did not take the off commands (%d), it is held in reset", err);
+        }
+    }
+    if (TPAD_OFF_HOLDS_RESET || err) {
+        tpad_hold_reset(d);
+        d->running = false; /* it needs the full start-up when it is switched on */
+    }
+    tpad_rx_stop(d);
+    tpad_inject_release(d);
+    d->is_off = true;
+    LOG_INF("TPAD: off%s", d->running ? (d->has_sleep && TPAD_SLEEP_WHEN_OFF ? " (pad asleep)" : "")
+                                       : " (pad held in reset)");
+}
+
+static void tpad_power_on(struct tpad_data *d) {
+    int err = -EIO;
+
+    d->is_off = false;
+    if (d->running) {
+        err = tpad_start_reporting(d); /* also clears the sleep bit */
+    }
+    if (err) {
+        d->running = tpad_init_device(d) == 0; /* if not: the receiving thread keeps trying */
+    }
+    d->win_n = 0;
+    atomic_set(&d->reinit_req, 0);
+    atomic_set(&d->rx_touching, 0);
+    atomic_set(&d->last_pkt_ms, (atomic_val_t)k_uptime_get_32());
+    LOG_INF("TPAD: on%s", d->running ? "" : " (the pad does not answer yet)");
+}
+
+#if IS_ENABLED(CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_OFF_WHILE_HOST_ASLEEP) && !defined(TPAD_HOST_TEST)
+#include <zmk/event_manager.h>
+#include <zmk/events/usb_conn_state_changed.h>
+#include <zmk/usb.h>
+
+/* the USB host sleeps: the pad is off, so that a touch does not wake the computer */
+static int tpad_usb_listener(const zmk_event_t *eh) {
+    zmk_touchpad_set_host_asleep(zmk_usb_get_status() == USB_DC_SUSPEND);
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(tpad_usb, tpad_usb_listener);
+ZMK_SUBSCRIPTION(tpad_usb, zmk_usb_conn_state_changed);
 #endif
 
 /* start the pad, then read its packets for ever */
@@ -1606,27 +1935,34 @@ static void tpad_rx_thread(void *a, void *b, void *c) {
             d->running = true;
             break;
         }
-        k_msleep(pause_ms);
+        k_sem_take(&tpad_power_sem, K_MSEC(pause_ms));
         pause_ms = pause_ms * 2 > TPAD_START_RETRY_MAX_MS ? TPAD_START_RETRY_MAX_MS : pause_ms * 2;
+        if (tpad_want_off()) {
+            break; /* switched off before it ever ran: the start-up happens when it is switched on */
+        }
     }
-    bool asleep = false;
 
     while (1) {
         uint8_t byte;
 
+        if (tpad_want_off() != d->is_off) {
+            if (d->is_off) {
+                tpad_power_on(d);
+            } else {
+                tpad_power_off(d);
+            }
+            continue;
+        }
+        if (d->is_off) {
+            k_sem_take(&tpad_power_sem, K_FOREVER); /* nothing to do until it is switched on */
+            continue;
+        }
         if (!d->running) { /* a restart failed: keep trying, slowly */
-            k_msleep(TPAD_START_RETRY_MAX_MS / 2);
-            tpad_recover(d);
+            k_sem_take(&tpad_power_sem, K_MSEC(TPAD_START_RETRY_MAX_MS / 2));
+            if (!tpad_want_off()) {
+                tpad_recover(d);
+            }
             continue;
-        }
-        if (tpad_host_asleep()) { /* optional: do not poll while the host sleeps */
-            asleep = true;
-            k_msleep(100);
-            continue;
-        }
-        if (asleep) { /* back from sleep: whatever the pad sent meanwhile is garbage */
-            asleep = false;
-            tpad_flush_after_gap(d);
         }
         if (tp_read(d, &byte, 50) == 0) {
             tpad_rx_byte(d, byte);
@@ -1664,18 +2000,45 @@ static int tpad_init(const struct device *dev) {
     d->cfg = dev->config;
     d->ptp_owner = true; /* the only instance */
     k_msgq_init(&d->pkt_q, d->pkt_q_buf, sizeof(struct tpad_pkt), TPAD_PKT_QUEUE_LEN);
+
+    if (!gpio_is_ready_dt(&d->cfg->clk) || !gpio_is_ready_dt(&d->cfg->data) ||
+        !gpio_is_ready_dt(&d->cfg->rst)) {
+        LOG_ERR("TPAD: GPIO controller not ready");
+        return -ENODEV;
+    }
+#if TPAD_USE_PIO
+    const int err = tpad_pio_setup(d);
+
+    if (err) {
+        return err;
+    }
+    /* the receiving thread sleeps between bytes: an ordinary priority, above the decoder */
+    const int rx_prio = K_PRIO_PREEMPT(11);
+#else
+    /* lowest priority: it busy-waits for the pad's clock, everything else may preempt it */
+    const int rx_prio = K_LOWEST_APPLICATION_THREAD_PRIO;
+#endif
     k_thread_create(&d->proc_thread, d->proc_stack, TPAD_THREAD_STACK_SIZE, tpad_proc_thread, d,
                     NULL, NULL, K_PRIO_PREEMPT(12), 0, K_NO_WAIT);
-    /* lowest priority: it busy-waits for the pad's clock, everything else may preempt it */
+    k_thread_name_set(&d->proc_thread, "tpad_proc");
     k_thread_create(&d->rx_thread, d->rx_stack, TPAD_THREAD_STACK_SIZE, tpad_rx_thread, d, NULL,
-                    NULL, K_LOWEST_APPLICATION_THREAD_PRIO, 0, K_MSEC(1000));
+                    NULL, rx_prio, 0, K_MSEC(1000));
+    k_thread_name_set(&d->rx_thread, "tpad_rx");
     return 0;
 }
 
-/* One pad only: every pad needs a receiver that busy-waits for its clock, and two of them at the same
- * priority would starve each other. Supporting several would need one shared polling thread. */
+/* One pad only: the driver keeps its state in one static instance (and the polled receiver busy-waits
+ * for the clock, so two of them would starve each other). */
 BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) <= 1,
              "only one Synaptics PS/2 touchpad is supported");
+
+#if TPAD_USE_PIO
+/* The GPIO number as the PIO sees it. GPIO32..47 of the RP2350B sit on a second controller in some
+ * Zephyr trees ("raspberrypi,pico-gpio-hi", pin 0 = GPIO32). */
+#define TPAD_GPIO_NUM(prop)                                                                        \
+    (DT_INST_GPIO_PIN(0, prop) +                                                                   \
+     (DT_NODE_HAS_COMPAT(DT_INST_GPIO_CTLR(0, prop), raspberrypi_pico_gpio_hi) ? 32 : 0))
+#endif
 
 static const struct tpad_config tpad_config = {
     .clk = GPIO_DT_SPEC_INST_GET(0, clk_gpios),
@@ -1685,6 +2048,11 @@ static const struct tpad_config tpad_config = {
     .x_max = DT_INST_PROP_OR(0, x_max, CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_X_MAX),
     .y_min = DT_INST_PROP_OR(0, y_min, CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_Y_MIN),
     .y_max = DT_INST_PROP_OR(0, y_max, CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_Y_MAX),
+#if TPAD_USE_PIO
+    .pio_dev = DEVICE_DT_GET(DT_INST_PHANDLE(0, pio)),
+    .clk_gpio = TPAD_GPIO_NUM(clk_gpios),
+    .data_gpio = TPAD_GPIO_NUM(data_gpios),
+#endif
 };
 
 DEVICE_DT_INST_DEFINE(0, &tpad_init, NULL, &tpad_data, &tpad_config, POST_KERNEL, 90, NULL);

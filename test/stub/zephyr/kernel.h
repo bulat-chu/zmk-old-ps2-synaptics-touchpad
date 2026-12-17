@@ -23,7 +23,7 @@
 struct k_thread { int x; };
 struct k_msgq { uint8_t *buf; size_t sz; int cap, head, cnt; };
 typedef long atomic_t; typedef long atomic_val_t;
-static inline void atomic_set(atomic_t *a, atomic_val_t v) { *a = v; }
+static inline atomic_val_t atomic_set(atomic_t *a, atomic_val_t v) { atomic_val_t o = *a; *a = v; return o; }
 static inline atomic_val_t atomic_get(const atomic_t *a) { return *a; }
 static inline bool atomic_cas(atomic_t *a, atomic_val_t o, atomic_val_t n) { if (*a != o) return false; *a = n; return true; }
 uint32_t k_uptime_get_32(void);
@@ -60,3 +60,8 @@ int k_work_reschedule(struct k_work_delayable *w, int delay);
 int k_work_cancel_delayable(struct k_work_delayable *w);
 #define DT_INST(i, c) 0
 #define DT_PROP_OR(n, p, d) (d)
+struct k_mutex { int x; };
+#define K_MUTEX_DEFINE(n) struct k_mutex n
+static inline int k_mutex_lock(struct k_mutex *m, int t) { (void)m; (void)t; return 0; }
+static inline int k_mutex_unlock(struct k_mutex *m) { (void)m; return 0; }
+static inline int k_thread_name_set(struct k_thread *t, const char *n) { (void)t; (void)n; return 0; }
