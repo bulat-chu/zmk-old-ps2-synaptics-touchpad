@@ -53,6 +53,18 @@ manifest:
 For a local build pass it as an extra module: `-DZMK_EXTRA_MODULES="/path/to/zmk-old-ps2-synaptics-touchpad"`
 (several modules are separated by `;`).
 
+## Trying the pad alone
+
+The module carries a test shield, `tpad_test`: only the touchpad (GPIO 0 = DATA, 1 = CLK, 2 = RST,
+received with `pio0`), no keys. Change the pins in `boards/shields/tpad_test/tpad_test.overlay`.
+
+```
+west build -p -d build/tpad_test -s zmk/app -b rpi_pico2/rp2350a/m33 -- \
+  -DSHIELD=tpad_test -DZMK_EXTRA_MODULES=/path/to/zmk-old-ps2-synaptics-touchpad
+```
+
+Add `-S zmk-usb-logging` (before `--`) to see the `TPAD:` log on the USB serial port.
+
 ## Devicetree (see `docs/example.overlay`)
 
 ```dts

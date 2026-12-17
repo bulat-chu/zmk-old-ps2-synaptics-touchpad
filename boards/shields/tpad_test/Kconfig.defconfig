@@ -1,0 +1,6 @@
+if SHIELD_TPAD_TEST
+
+config ZMK_KEYBOARD_NAME
+    default "TPad-Test"
+
+endif

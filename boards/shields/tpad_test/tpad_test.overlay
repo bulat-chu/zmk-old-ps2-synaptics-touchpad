@@ -1,0 +1,40 @@
+/*
+ * Test shield: only the touchpad, no keyboard (one RP2040/RP2350 board, the pad on GPIO 0/1/2).
+ * Build: west build -b rpi_pico2/rp2350a/m33 -s zmk/app -- -DSHIELD=tpad_test
+ *        -DZMK_EXTRA_MODULES=/path/to/zmk-old-ps2-synaptics-touchpad
+ * Change the pins below to your wiring.
+ */
+#include <dt-bindings/gpio/gpio.h>
+
+&pio0 {
+    status = "okay";
+};
+
+/ {
+    chosen {
+        zmk,kscan = &kscan_none;
+    };
+
+    /* no keys: ZMK needs a key scanner, this one never reports anything */
+    kscan_none: kscan_none {
+        compatible = "zmk,kscan-mock";
+        rows = <1>;
+        columns = <1>;
+        events = <>;
+    };
+
+    touchpad_ps2: touchpad_ps2 {
+        compatible = "zmk,input-touchpad-synaptics-ps2";
+        status = "okay";
+        clk-gpios = <&gpio0 1 GPIO_ACTIVE_HIGH>;
+        data-gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
+        rst-gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+        pio = <&pio0>;
+    };
+
+    touchpad_input_listener: touchpad_input_listener {
+        compatible = "zmk,input-listener";
+        status = "okay";
+        device = <&touchpad_ps2>;
+    };
+};
