@@ -17,6 +17,12 @@ capabilities with ADV_GESTURE, no image sensor, no middle button). Resolution as
 
 A multi-byte sequence must never be resent byte by byte after a lost ACK; repeat the whole sequence.
 
+## Off and sleep
+
+`F5` stops reporting. Capabilities bit 4 (`0xd047b1` has it) means the pad has a sleep mode: mode byte
+bit 3 (`sliced(0xCD)` + `F3 14`) stops scanning; `sliced(0xC5)` + `F3 14` wakes it, then advanced gesture
+mode and `F4` are sent again.
+
 ## Packets (6 bytes)
 
 Sync: `(b0 & 0xC8) == 0x80` and `(b3 & 0xC8) == 0xC0`. Re-synchronise by sliding one byte, not by

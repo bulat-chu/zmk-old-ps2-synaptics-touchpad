@@ -1478,6 +1478,9 @@ static void tpad_report(struct tpad_data *d, uint32_t ms) {
 #endif
             LOG_INF("TPAD: queue-max=%u/%d max-irq-lock=%u us restarts=%u", d->q_max,
                     TPAD_PKT_QUEUE_LEN, tpad_max_lock_us, d->reinits);
+#if TPAD_USE_PIO
+            LOG_INF("TPAD: PIO receiver put back in step %u times", tpad_pio.restarts);
+#endif
             LOG_INF("TPAD: all fingers up (dropped=%u bad_sync=%u skipped=%u)  suppressed: down=%u "
                     "count=%u landing=%u hookback=%u jump=%u lift-drift=%u  "
                     "second-finger-missing=%u",
@@ -2035,9 +2038,10 @@ BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) <= 1,
 #if TPAD_USE_PIO
 /* The GPIO number as the PIO sees it. GPIO32..47 of the RP2350B sit on a second controller in some
  * Zephyr trees ("raspberrypi,pico-gpio-hi", pin 0 = GPIO32). */
+#define TPAD_CTLR_IS_HI_(ctlr) DT_NODE_HAS_COMPAT(ctlr, raspberrypi_pico_gpio_hi)
+#define TPAD_CTLR_IS_HI(ctlr) TPAD_CTLR_IS_HI_(ctlr)
 #define TPAD_GPIO_NUM(prop)                                                                        \
-    (DT_INST_GPIO_PIN(0, prop) +                                                                   \
-     (DT_NODE_HAS_COMPAT(DT_INST_GPIO_CTLR(0, prop), raspberrypi_pico_gpio_hi) ? 32 : 0))
+    (DT_INST_GPIO_PIN(0, prop) + (TPAD_CTLR_IS_HI(DT_GPIO_CTLR(DT_DRV_INST(0), prop)) ? 32 : 0))
 #endif
 
 static const struct tpad_config tpad_config = {

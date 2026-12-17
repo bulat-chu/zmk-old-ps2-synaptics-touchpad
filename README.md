@@ -18,13 +18,22 @@ firmware serves everything. In PTP mode the module sends no mouse events at all.
   (tested with ZMK on Zephyr 4.1).
 * A touchpad with a PS/2 interface (3.3 V logic: use a level shifter if your MCU is not 5 V tolerant).
   Pins: CLK, DATA and RST of the pad. RST of the X201 pad is active low.
-* Nothing else: the module talks PS/2 by itself (polled, bit-banged) and does **not** need the
-  `ps2_gpio` driver or any TrackPoint module.
+* Nothing else: the module talks PS/2 by itself and does **not** need the `ps2_gpio` driver or any
+  TrackPoint module (it works next to one).
 
-> The PS/2 transfers are polled, and the receiving thread runs at the lowest priority and busy-waits for the
-> pad's clock. This was a deliberate choice: an interrupt-driven PS/2 host sampled the bits too late on
-> this pad (the ACK `0xFA` was read as `0xF6`). It costs idle time (the MCU never sleeps while the module
-> runs), so keep that in mind for battery-powered builds.
+### How the bytes are received
+
+* **RP2040 / RP2350 (recommended): PIO.** Add `pio = <&pio0>;` to the touchpad node and enable that PIO
+  block. A PIO state machine samples DATA at every falling edge of CLK and hands whole bytes to the
+  driver. No interrupts are locked while receiving, the receiving thread sleeps between bytes, and an
+  interrupt-driven PS/2 TrackPoint on the same chip is not disturbed. The pins stay ordinary GPIOs.
+  CLK and DATA must both be in GPIO 0..31 or both in 16..47 (RP2350B).
+* **Any other chip: polled.** Without `pio` the CPU waits for the clock edges itself and locks
+  interrupts for about 1 ms per byte (that is 30–50 % of the time while a finger is on the pad), and the
+  receiving thread never lets the MCU sleep. It was the first implementation: an interrupt-driven PS/2
+  host sampled the bits too late on this pad (the ACK `0xFA` was read as `0xF6`).
+
+Commands to the pad (start-up, on/off) are sent by the CPU in both cases.
 
 ## Adding the module
 
@@ -47,6 +56,10 @@ For a local build pass it as an extra module: `-DZMK_EXTRA_MODULES="/path/to/zmk
 ## Devicetree (see `docs/example.overlay`)
 
 ```dts
+&pio0 {
+    status = "okay";
+};
+
 / {
     touchpad_ps2: touchpad_ps2 {
         compatible = "zmk,input-touchpad-synaptics-ps2";
@@ -54,6 +67,7 @@ For a local build pass it as an extra module: `-DZMK_EXTRA_MODULES="/path/to/zmk
         clk-gpios  = <&gpio0 1 GPIO_ACTIVE_HIGH>;
         data-gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
         rst-gpios  = <&gpio0 2 GPIO_ACTIVE_LOW>;
+        pio = <&pio0>;                       /* RP2040/RP2350: receive with PIO */
     };
 
     touchpad_input_listener: touchpad_input_listener {
@@ -90,6 +104,34 @@ y-min = <394>;   y-max = <5591>;
 ptp-width-mm10 = <589>;  ptp-height-mm10 = <251>;   /* physical size in 0.1 mm, PTP mode */
 ```
 
+## Switching the touchpad off
+
+* **While the USB host sleeps** the pad is switched off by itself (`OFF_WHILE_HOST_ASLEEP=y`): a touch
+  can then not wake the computer. It comes back when the host wakes up.
+* **With a key**: the behavior `zmk,behavior-touchpad-power` takes `TPAD_ON`, `TPAD_OFF` or `TPAD_TOGGLE`:
+
+  ```dts
+  #include <dt-bindings/zmk/touchpad_power.h>
+  / {
+      behaviors {
+          tpad: touchpad_power {
+              compatible = "zmk,behavior-touchpad-power";
+              #binding-cells = <1>;
+          };
+      };
+  };
+  /* in a layer: &tpad TPAD_TOGGLE */
+  ```
+* **From C** (another module, e.g. a ThinkPad Fn+F8 cycle over TrackPoint and touchpad):
+  `zmk_touchpad_set_enabled()`, `zmk_touchpad_is_enabled()`, `zmk_touchpad_toggle()` in
+  `<zmk/touchpad_power.h>`.
+
+Off means: reporting disabled (`F5`), the pad put into its own sleep mode (`SLEEP_WHEN_OFF`, for pads with
+the sleep capability; the X201 pad has it), the host told that all fingers and buttons are up, and nothing
+is read. Switching on sets the mode again, which also wakes the pad (about 0.1 s). With
+`OFF_HOLDS_RESET=y` the pad is held in reset instead (least power, but switching on takes the whole
+start-up, about 2.5 s). If the pad does not take the off commands it is held in reset as well.
+
 ## Tuning (Kconfig, prefix `CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_`)
 
 | Symbol | Default | Meaning |
@@ -110,7 +152,9 @@ ptp-width-mm10 = <589>;  ptp-height-mm10 = <251>;   /* physical size in 0.1 mm, 
 | `THIRD_FINGER_ON_PACKETS` / `_OFF_` | 6 / 3 | debounce of the pad's flickering "three fingers" flag |
 | `X_MIN` `X_MAX` `Y_MIN` `Y_MAX` | 1054 5939 394 5591 | active area in pad units (measure yours in the log) |
 | `RECOVERY`, `RECOVERY_STALL_MS` | y, 300 | start the pad again when it restarts by itself (its `AA 00` answer outside a packet) or stops sending while a finger is on it; at most once in 5 s, and the host is told that all fingers are up |
-| `PAUSE_WHEN_USB_SUSPENDED` | n | do not poll while the USB host sleeps (saves power, but the pad cannot wake the host; not for builds that also use Bluetooth) |
+| `OFF_WHILE_HOST_ASLEEP` | y | switch the pad off while the USB host is suspended (a touch cannot wake it) |
+| `SLEEP_WHEN_OFF` | y | use the pad's sleep mode while it is off |
+| `OFF_HOLDS_RESET` | n | hold the pad in reset while it is off (slow to switch on) |
 | `PTP` | y | enable PTP mode |
 | `PTP_TYPING_GUARD` | n | mark touches right after a key press as palm also in PTP mode (the host has its own disable-while-typing) |
 | `PTP_WIDTH_MM10`, `PTP_HEIGHT_MM10` | 589, 251 | **physical size of the active surface in 0.1 mm, told to the host. Measure your pad.** |
@@ -118,14 +162,14 @@ ptp-width-mm10 = <589>;  ptp-height-mm10 = <251>;   /* physical size in 0.1 mm, 
 | `PTP_THIRD_FINGER` | y | report a third contact (the pad only counts the third finger, the contact follows the middle of the other two); turn off to report at most two |
 | `PTP_HID_DEVICE` | "HID_1" | name of the USB HID device used for the touchpad interface |
 | `PTP_FRAME_ON_AGM` | n | experimental: a frame for every second-finger packet |
-| `LOG_INTERVAL_MS` | 200 | how often finger coordinates are logged (every line briefly interrupts the polled receive) |
+| `LOG_INTERVAL_MS` | 200 | how often finger coordinates are logged (with the polled receiver every line briefly interrupts the reading) |
 
 ## Debugging
 
 The log shows the pad's own view (`TPAD: 2 fingers f1=… f2=… w=…`) and, in PTP mode, what is really sent
-(`TPAD: PTP sent count=2 [id0 down x,y] …`) plus, when all fingers are up, USB counters (frames sent, write errors, endpoint waits that timed out, motion frames dropped while the endpoint was busy, forced endpoint resets) and `queue-max` / `max-irq-lock` (the fullest the packet queue has been, the longest time interrupts were locked by the PS/2 transport in microseconds).
+(`TPAD: PTP sent count=2 [id0 down x,y] …`) plus, when all fingers are up, USB counters (frames sent, write errors, endpoint waits that timed out, motion frames dropped while the endpoint was busy, forced endpoint resets) and `queue-max` / `max-irq-lock` (the fullest the packet queue has been, the longest time interrupts were locked by the PS/2 transport in microseconds; with PIO only commands lock them) and, with PIO, how often the receiver had to be put back in step.
 
-Reliability notes: the pad is started again and again until it answers (pauses grow to 10 s), so it may be plugged in after the adapter; if packets are lost the cursor does not jump; interrupts are locked only while a PS/2 byte is on the wire, not while waiting for the pad. To see what the host
+Reliability notes: the pad is started again and again until it answers (pauses grow to 10 s), so it may be plugged in after the adapter; if packets are lost the cursor does not jump; a lift made up by the driver (switching off, restart) is never taken for a tap. To see what the host
 receives on Linux:
 
 ```
@@ -149,12 +193,12 @@ descriptor with `hid-tools` when it is installed. No hardware needed.
 * The pad reports positions of **two** fingers; a third finger is only counted (`w = 1`). In PTP mode the
   third contact is made up from the other two. Pinch is possible with two separated fingers only.
 * Two fingers placed very close together may be reported by the pad as one wide finger.
-* The module drives one touchpad: every pad needs a receiver that busy-waits for its clock, and two of
-  them at the same priority would starve each other. Several pads would need one shared polling thread.
+* The module drives one touchpad (its state is a single static instance).
 * The PTP certification blob is the default one documented by Microsoft; the device is not certified.
 
 See `docs/PROTOCOL.md` for what was learned about the pad's packet format.
 
 ## License
 
-Choose a license and add a `LICENSE` file (the sources carry no license header yet).
+The Kconfig, CMake and new files say MIT (SPDX); choose the license for the whole module and add a
+`LICENSE` file.
