@@ -1,4 +1,7 @@
 build/
 *.o
-test/harness*
+test/harness0
+test/harness1
 test/ptp_test
+test/out*.txt
+test/desc.hex

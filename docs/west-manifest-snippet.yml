@@ -3,6 +3,6 @@ manifest:
     - name: YOUR_GITHUB_NAME
       url-base: https://github.com/YOUR_GITHUB_NAME
   projects:
-    - name: zmk-synaptics-touchpad
+    - name: zmk-old-ps2-synaptics-touchpad
       remote: YOUR_GITHUB_NAME
       revision: main

@@ -1,4 +1,4 @@
-name: zmk-synaptics-touchpad
+name: zmk-old-ps2-synaptics-touchpad
 build:
   cmake: .
   kconfig: Kconfig

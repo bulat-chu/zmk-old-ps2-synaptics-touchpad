@@ -1,4 +1,4 @@
-# zmk-synaptics-touchpad
+# zmk-old-ps2-synaptics-touchpad
 
 A ZMK module for **Synaptics PS/2 touchpads** (developed on the ThinkPad X201 pad) that works in two ways:
 
@@ -36,12 +36,12 @@ manifest:
     - name: YOUR_GITHUB_NAME
       url-base: https://github.com/YOUR_GITHUB_NAME
   projects:
-    - name: zmk-synaptics-touchpad
+    - name: zmk-old-ps2-synaptics-touchpad
       remote: YOUR_GITHUB_NAME
       revision: main
 ```
 
-For a local build pass it as an extra module: `-DZMK_EXTRA_MODULES="/path/to/zmk-synaptics-touchpad"`
+For a local build pass it as an extra module: `-DZMK_EXTRA_MODULES="/path/to/zmk-old-ps2-synaptics-touchpad"`
 (several modules are separated by `;`).
 
 ## Devicetree (see `docs/example.overlay`)
