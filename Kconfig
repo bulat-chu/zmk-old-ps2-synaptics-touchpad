@@ -1,0 +1,240 @@
+# Synaptics PS/2 touchpad driver with mouse mode and Windows Precision Touchpad (PTP) mode.
+# SPDX-License-Identifier: MIT
+
+DT_COMPAT_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2 := zmk,input-touchpad-synaptics-ps2
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2
+	bool
+	default $(dt_compat_enabled,$(DT_COMPAT_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2))
+	select INPUT
+
+if ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_SPEED_PERCENT
+	int "Cursor speed, percent (100 = one cursor step per pad unit)"
+	default 25
+	help
+	  The vertical speed is corrected by the resolution that the pad reports, so that the same
+	  finger travel in mm moves the cursor equally far horizontally and vertically.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_TAP_MAX_MS
+	int "Longest touch that still counts as a tap (ms)"
+	default 310
+	help
+	  310 is the value from the vendor's Windows driver defaults.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_TAP_MOVE
+	int "Largest finger travel during a tap (pad units, |dx| + |dy|)"
+	default 150
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_DRAG_WINDOW_MS
+	int "Time after a tap in which a new touch starts a drag (ms)"
+	default 300
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_TYPING_GUARD_MS
+	int "A touch that starts within this time after a key press is ignored (ms, 0 = off)"
+	default 350
+	help
+	  Modifier keys do not count, so ctrl-click and shift-click keep working.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PALM_PACKETS
+	int "Wide contact (w >= 8) for this many packets in a row is a palm"
+	default 4
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_NATURAL_SCROLL
+	bool "Natural scrolling (the content follows the fingers)"
+	default y
+	help
+	  Turn off to invert the direction of the two-finger scroll, both vertical and horizontal.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_SCROLL_MM_PER_NOTCH_X10
+	int "Finger travel for one wheel notch, in tenths of a mm"
+	default 40
+	help
+	  40 = 4.0 mm per notch. Smaller numbers scroll faster. The pad's own resolution is used, so
+	  the distance is the same horizontally and vertically.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_SCROLL_AXIS_LOCK
+	bool "Scroll only along one axis (chosen after the first 2.5 mm)"
+	default y
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP
+	bool "Windows Precision Touchpad (PTP) mode over a second USB HID interface"
+	depends on ZMK_USB
+	default y
+	help
+	  The host chooses the mode: a host that knows precision touchpads (Windows 10/11, Linux with
+	  hid-multitouch) switches the device to touchpad mode and does the gestures itself, any other
+	  host keeps the mouse mode with the gestures made by this driver. Needs
+	  CONFIG_USB_HID_DEVICE_COUNT=2 and CONFIG_HID_INTERRUPT_EP_MPS=64 in the shield's .conf.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_WIDTH_MM10
+	int "Width of the touch area in tenths of a millimetre (told to the host)"
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP
+	default 589
+	help
+	  Measure the active surface and set this. The default is calculated from the resolution that
+	  the pad reports (83 units/mm). A wrong size makes gestures too fast or too slow.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_HEIGHT_MM10
+	int "Height of the touch area in tenths of a millimetre (told to the host)"
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP
+	default 251
+	help
+	  The default is calculated from the resolution that the pad reports (207 units/mm).
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_MATCH_MAX
+	int "Largest move of a finger between two frames to stay the same contact (x-units)"
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP
+	default 1500
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_HID_DEVICE
+	string "Name of the USB HID device used for the touchpad interface"
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP
+	default "HID_1"
+	help
+	  ZMK's keyboard/mouse interface is HID_0. Change this if another HID device is already
+	  using HID_1 in your build.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_THIRD_FINGER
+	bool "Report a third contact when the pad counts three fingers"
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP
+	default y
+	help
+	  The pad only counts the third finger, it gives no position. The contact reported to the host
+	  follows the middle of the other two, which is enough for three-finger gestures. Turn it off
+	  to report at most two contacts.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_FRAME_ON_AGM
+	bool "Also send a PTP frame for every second-finger packet (doubles the frame rate)"
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP
+	default n
+	help
+	  Experimental. Both fingers get fresher positions, but twice as many USB reports are sent.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_LIFT_GRACE_FRAMES
+	int "Frames a finger may be missing before it is lifted, while the pad still reports 2+ fingers"
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP
+	default 3
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_F2_STALE_MS
+	int "The second finger is believed for this long after its last packet (ms)"
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP
+	default 100
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY
+	bool "Start the pad again when it restarts by itself or stops answering"
+	default y
+	help
+	  Detects the pad's reset answer outside of a packet and packets that stop while a finger is on the
+	  pad, then repeats the whole start-up. At most once in 5 seconds.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY_STALL_MS
+	int "Silence with a finger on the pad that counts as a stalled pad (ms)"
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY
+	default 300
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PAUSE_WHEN_USB_SUSPENDED
+	bool "Do not poll the pad while the USB host is suspended"
+	depends on ZMK_USB
+	default n
+	help
+	  Saves power while the host sleeps, but then the touchpad cannot wake the host. Do not use it
+	  if the device is also used over Bluetooth.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_TYPING_GUARD
+	bool "Mark touches that start right after a key press as palm also in PTP mode"
+	depends on ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP
+	default n
+	help
+	  Windows and libinput have their own disable-while-typing. Turn this on only if the host does not.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_Z_ON
+	int "Pressure (z, 0..255) at which a finger starts to count as touching"
+	default 30
+	help
+	  Together with Z_OFF this forms a hysteresis, so that a finger with a pressure near the
+	  threshold does not flicker between "touching" and "not touching". The Linux driver uses
+	  30 / 25 as well.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_Z_OFF
+	int "Pressure (z, 0..255) below which a finger stops counting as touching"
+	default 25
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_SUPPRESS_DOWN_PACKETS
+	int "Packets without cursor motion after a finger lands"
+	default 3
+	help
+	  The first positions of a landing finger are not settled yet (x = y = 1 and a rising
+	  pressure were seen in the logs).
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_SUPPRESS_COUNT_CHANGE_PACKETS
+	int "Packets without cursor motion after the number of fingers changes"
+	default 3
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_HOOKBACK_Z
+	int "Pressure below which a falling pressure is treated as a finger being lifted"
+	default 80
+	help
+	  While z is below this value and still falling, the position is not used for cursor motion
+	  (stops the small "hook" when a finger leaves the pad).
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_THIRD_FINGER_ON_PACKETS
+	int "Packets in a row with the pad reporting three fingers before a third finger is believed"
+	default 6
+	help
+	  While two fingers move, the pad's three-finger flag flickers. About 12 ms per packet.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_THIRD_FINGER_OFF_PACKETS
+	int "Packets in a row with the pad reporting two fingers before the third finger is dropped"
+	default 3
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_LAND_Z_RISE
+	int "No cursor motion while the pressure rises faster than this per packet"
+	default 6
+	help
+	  A light touch builds up pressure over 10-15 packets, and the measured position shifts by
+	  100-150 pad units meanwhile. The move is not sent until the pressure has settled.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_LAND_MAX_PACKETS
+	int "Give up waiting for the pressure to settle after this many packets of a touch"
+	default 15
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_LIFT_DELAY_PACKETS
+	int "Cursor steps held back to throw away the drift when the finger is lifted (0..4)"
+	range 0 4
+	default 3
+	help
+	  Every packet is about 12 ms. The cursor is this many packets late, and the last steps
+	  before the finger leaves the pad are discarded. 0 switches it off.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_MAX_JUMP
+	int "Largest move of a finger between two packets (pad units, |dx| + |dy|)"
+	default 800
+	help
+	  Bigger steps are dropped as glitches, at most two in a row.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_LOG_INTERVAL_MS
+	int "How often finger coordinates are logged while the pad is touched (ms, 0 = every packet)"
+	default 200
+	help
+	  Every log line interrupts the polled reading for a moment and can damage a packet, so keep
+	  this high (200 or more) while only looking at the log.
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_X_MIN
+	int "Left edge of the touch area (pad units)"
+	default 1054
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_X_MAX
+	int "Right edge of the touch area (pad units)"
+	default 5939
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_Y_MIN
+	int "Bottom edge of the touch area (pad units)"
+	default 394
+
+config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_Y_MAX
+	int "Top edge of the touch area (pad units)"
+	default 5591
+
+endif # ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2

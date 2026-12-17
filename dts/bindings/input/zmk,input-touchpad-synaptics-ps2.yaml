@@ -1,0 +1,49 @@
+description: Synaptics PS/2 touchpad (absolute mode with advanced gesture mode, two finger positions)
+
+compatible: "zmk,input-touchpad-synaptics-ps2"
+
+properties:
+  clk-gpios:
+    type: phandle-array
+    required: true
+    description: |
+      GPIO connected to the PS/2 clock line of the touchpad (through the level shifter).
+
+  data-gpios:
+    type: phandle-array
+    required: true
+    description: |
+      GPIO connected to the PS/2 data line of the touchpad (through the level shifter).
+
+  rst-gpios:
+    type: phandle-array
+    required: true
+    description: |
+      GPIO connected to the RST pin of the touchpad. The reset is performed by making the pin
+      active for 600 ms, so describe the real polarity (this pad: GPIO_ACTIVE_LOW).
+
+  x-min:
+    type: int
+    description: Left edge of the active area in pad units (default: CONFIG_..._X_MIN).
+
+  x-max:
+    type: int
+    description: Right edge of the active area in pad units (default: CONFIG_..._X_MAX).
+
+  y-min:
+    type: int
+    description: Bottom edge of the active area in pad units (default: CONFIG_..._Y_MIN).
+
+  y-max:
+    type: int
+    description: Top edge of the active area in pad units (default: CONFIG_..._Y_MAX).
+
+  ptp-width-mm10:
+    type: int
+    description: |
+      Physical width of the active area in tenths of a millimetre, told to the host in PTP mode
+      (default: CONFIG_..._PTP_WIDTH_MM10). Only the first touchpad is used for the PTP interface.
+
+  ptp-height-mm10:
+    type: int
+    description: Physical height of the active area in tenths of a millimetre (default: CONFIG_..._PTP_HEIGHT_MM10).

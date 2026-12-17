@@ -1,0 +1,6 @@
+name: zmk-synaptics-touchpad
+build:
+  cmake: .
+  kconfig: Kconfig
+  settings:
+    dts_root: .

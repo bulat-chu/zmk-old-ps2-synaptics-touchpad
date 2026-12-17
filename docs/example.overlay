@@ -1,0 +1,22 @@
+/ {
+    /* Synaptics PS/2 touchpad behind a level shifter: CLK, DATA, RST */
+    touchpad_ps2: touchpad_ps2 {
+        compatible = "zmk,input-touchpad-synaptics-ps2";
+        status = "okay";
+        clk-gpios = <&gpio0 1 GPIO_ACTIVE_HIGH>;
+        data-gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
+        rst-gpios = <&gpio0 2 GPIO_ACTIVE_LOW>; /* active low on the ThinkPad X201 pad */
+
+        /* optional, per device (defaults come from Kconfig) */
+        // x-min = <1054>;  x-max = <5939>;
+        // y-min = <394>;   y-max = <5591>;
+        // ptp-width-mm10 = <589>;  ptp-height-mm10 = <251>;
+    };
+
+    /* turns the module's input events into a HID mouse (mouse mode) */
+    touchpad_input_listener: touchpad_input_listener {
+        compatible = "zmk,input-listener";
+        status = "okay";
+        device = <&touchpad_ps2>;
+    };
+};
