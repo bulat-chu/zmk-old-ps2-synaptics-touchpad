@@ -348,9 +348,13 @@ static int wait_clk(const struct tpad_data *d, int level, uint32_t timeout_us) {
 /*
  * The receive program. The pins are only known at run time, so it is assembled here:
  *
- *   0: wait 0 gpio CLK [2]   ; falling edge; DATA is sampled ~1.5 us later (stable while CLK is low)
- *   1: in   pins, 1          ; DATA (in_base = DATA)
- *   2: wait 1 gpio CLK       ; rising edge   (wrap 2 -> 0)
+ *   0: wait 0 pin CLK-DATA [2] ; falling edge; DATA is sampled ~1.5 us later (stable while CLK is low)
+ *   1: in   pins, 1            ; DATA (in_base = DATA)
+ *   2: wait 1 pin CLK-DATA     ; rising edge   (wrap 2 -> 0)
+ *
+ * CLK is addressed relative to the IN pins ("wait pin"), not as "wait gpio": the SDK maps the IN
+ * base for a GPIO base of 16 (GPIO32..47 on the RP2350B), but only newer SDKs also correct the
+ * index of "wait gpio" when the program is loaded. With "wait pin" both SDK versions are right.
  *
  * Autopush after 11 bits, shifting right: a frame ends up in bits 21..31 of the FIFO word.
  * The state machine runs at about 2 MHz, so spikes on CLK shorter than ~0.5 us are not seen.
@@ -425,9 +429,11 @@ static int tpad_pio_setup(const struct tpad_data *d) {
 #endif
     }
 
-    tpad_pio.insn[0] = pio_encode_wait_gpio(false, clk & 31) | pio_encode_delay(2);
+    const uint clk_idx = (clk - data) & 31; /* CLK as seen from the IN pins (base = DATA) */
+
+    tpad_pio.insn[0] = pio_encode_wait_pin(false, clk_idx) | pio_encode_delay(2);
     tpad_pio.insn[1] = pio_encode_in(pio_pins, 1);
-    tpad_pio.insn[2] = pio_encode_wait_gpio(true, clk & 31);
+    tpad_pio.insn[2] = pio_encode_wait_pin(true, clk_idx);
     tpad_pio.program = (struct pio_program){
         .instructions = tpad_pio.insn,
         .length = ARRAY_SIZE(tpad_pio.insn),
