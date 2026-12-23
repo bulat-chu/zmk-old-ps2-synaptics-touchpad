@@ -133,7 +133,10 @@ config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY
 	default y
 	help
 	  Detects the pad's reset answer outside of a packet and packets that stop while a finger is on the
-	  pad, then repeats the whole start-up. At most once in 5 seconds.
+	  pad, then starts it again: first quickly (mode and reporting only, about 0.1 s), the whole
+	  start-up (reset pulse, self-test, queries, about 2.3 s) only if that fails. At most once a
+	  second. A pad that does not answer is listened to, so it is started as soon as it is plugged
+	  in again.
 
 config ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY_STALL_MS
 	int "Silence with a finger on the pad that counts as a stalled pad (ms)"

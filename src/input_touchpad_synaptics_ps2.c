@@ -76,7 +76,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TPAD_THIRD_OFF CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_THIRD_FINGER_OFF_PACKETS
 #define TPAD_RECOVERY IS_ENABLED(CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY)
 #define TPAD_STALL_MS CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_RECOVERY_STALL_MS
-#define TPAD_REINIT_MIN_MS 5000 /* the pad is restarted at most this often */
+#define TPAD_REINIT_MIN_MS 1000 /* the pad is restarted at most this often */
 #define TPAD_PTP_TYPING_GUARD IS_ENABLED(CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_PTP_TYPING_GUARD)
 #define TPAD_LAND_Z_RISE CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_LAND_Z_RISE
 #define TPAD_LAND_MAX CONFIG_ZMK_INPUT_TOUCHPAD_SYNAPTICS_PS2_LAND_MAX_PACKETS
@@ -201,6 +201,7 @@ struct tpad_data {
     atomic_t reinit_req;  /* the pad announced a reset: self-test result 0xAA 0x00 */
     bool gap;             /* receiving thread: a packet was lost, the next one carries the mark */
     bool running;         /* the pad has been started and is sending (receiving thread only) */
+    bool identified;      /* the full start-up has succeeded once: capabilities known */
     uint32_t q_max;       /* the fullest the packet queue has been */
     uint8_t skip_prev;
     uint32_t reinits;
@@ -1778,6 +1779,7 @@ static int tpad_init_device(struct tpad_data *d) {
     if (err) {
         return err;
     }
+    d->identified = true;
     LOG_INF("TPAD: running, put fingers on the pad");
     return 0;
 }
@@ -1819,6 +1821,25 @@ static void tpad_inject_release(struct tpad_data *d) {
     }
 }
 
+/*
+ * Quick start: the pad was running before, so its capabilities are known. After its own reset
+ * (power back after a plug-in, 0xAA 0x00) it has finished its self-test and only lost its mode:
+ * setting the mode and enabling reporting is enough (about 0.1 s instead of the full start-up with
+ * the reset pulse, the self-test and the queries, about 2.3 s).
+ */
+static bool tpad_quick_start(struct tpad_data *d) {
+    if (!d->identified) {
+        return false;
+    }
+    tp_drain(d);
+    d->win_n = 0;
+    if (tpad_start_reporting(d) != 0) {
+        return false;
+    }
+    LOG_INF("TPAD: running again (quick start)");
+    return true;
+}
+
 static bool tpad_recover(struct tpad_data *d) {
     bool ok = false;
 
@@ -1826,6 +1847,7 @@ static bool tpad_recover(struct tpad_data *d) {
     atomic_set(&d->last_reinit_ms, (atomic_val_t)k_uptime_get_32());
     atomic_set(&d->reinit_req, 0);
     LOG_WRN("TPAD: the pad stopped answering or restarted, starting it again (restart %u)", d->reinits);
+    ok = tpad_quick_start(d);
     for (int i = 0; i < TPAD_INIT_ATTEMPTS && !ok; i++) {
         ok = tpad_init_device(d) == 0;
         if (!ok) {
@@ -1983,9 +2005,32 @@ static void tpad_rx_thread(void *a, void *b, void *c) {
             k_sem_take(&tpad_power_sem, K_FOREVER); /* nothing to do until it is switched on */
             continue;
         }
-        if (!d->running) { /* a restart failed: keep trying, slowly */
-            k_sem_take(&tpad_power_sem, K_MSEC(TPAD_START_RETRY_MAX_MS / 2));
-            if (!tpad_want_off()) {
+        if (!d->running) { /* a restart failed (pad unplugged?): keep trying, slowly */
+            /* meanwhile listen: a pad that is plugged in again announces itself with 0xAA 0x00 */
+            const uint32_t t0 = k_uptime_get_32();
+            bool announced = false;
+            uint8_t prev = 0;
+
+            while (!announced && !tpad_want_off() &&
+                   (k_uptime_get_32() - t0) < TPAD_START_RETRY_MAX_MS / 2) {
+                if (tp_read(d, &byte, 50) == 0) {
+                    announced = prev == 0xAA && byte == 0x00;
+                    prev = byte;
+                }
+            }
+            if (tpad_want_off()) {
+                continue;
+            }
+            if (announced) {
+                k_msleep(10);
+                LOG_INF("TPAD: the pad is back");
+            }
+            if (announced && tpad_quick_start(d)) {
+                d->running = true;
+                atomic_set(&d->reinit_req, 0);
+                atomic_set(&d->last_reinit_ms, (atomic_val_t)k_uptime_get_32());
+                tpad_inject_release(d);
+            } else {
                 tpad_recover(d);
             }
             continue;

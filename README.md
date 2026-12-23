@@ -163,7 +163,7 @@ start-up, about 2.5 s). If the pad does not take the off commands it is held in 
 | `HOOKBACK_Z`, `MAX_JUMP` | 80 / 800 | lift-off and glitch filters |
 | `THIRD_FINGER_ON_PACKETS` / `_OFF_` | 6 / 3 | debounce of the pad's flickering "three fingers" flag |
 | `X_MIN` `X_MAX` `Y_MIN` `Y_MAX` | 1054 5939 394 5591 | active area in pad units (measure yours in the log) |
-| `RECOVERY`, `RECOVERY_STALL_MS` | y, 300 | start the pad again when it restarts by itself (its `AA 00` answer outside a packet) or stops sending while a finger is on it; at most once in 5 s, and the host is told that all fingers are up |
+| `RECOVERY`, `RECOVERY_STALL_MS` | y, 300 | start the pad again when it restarts by itself (its `AA 00` answer outside a packet, for example after it is plugged in again) or stops sending while a finger is on it; first a quick start (mode and reporting only, about 0.1 s), the whole start-up (about 2.3 s) only if that fails; at most once a second, and the host is told that all fingers are up |
 | `OFF_WHILE_HOST_ASLEEP` | y | switch the pad off while the USB host is suspended (a touch cannot wake it) |
 | `SLEEP_WHEN_OFF` | y | use the pad's sleep mode while it is off |
 | `OFF_HOLDS_RESET` | n | hold the pad in reset while it is off (slow to switch on) |
