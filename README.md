@@ -21,6 +21,10 @@ firmware serves everything. In PTP mode the module sends no mouse events at all.
 * Nothing else: the module talks PS/2 by itself and does **not** need the `ps2_gpio` driver or any
   TrackPoint module (it works next to one).
 
+## How to connect
+
+A brief description can be found [here](https://github.com/bulat-chu/zmk-old-ps2-synaptics-touchpad/blob/main/hardware-info.md).
+
 ### How the bytes are received
 
 * **RP2040 / RP2350 (recommended): PIO.** Add `pio = <&pio0>;` to the touchpad node and enable that PIO
