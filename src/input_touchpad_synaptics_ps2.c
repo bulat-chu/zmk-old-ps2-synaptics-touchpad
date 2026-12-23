@@ -229,7 +229,7 @@ struct tpad_data {
     uint32_t last_log_ms;
 };
 
-/* the longest time interrupts have been locked by the transport, in microseconds */
+/* the longest lock by the transport, in microseconds (interrupts; with PIO: other threads) */
 static volatile uint32_t tpad_max_lock_us;
 
 #ifdef TPAD_HOST_TEST
@@ -298,7 +298,8 @@ static void tpad_rel(struct tpad_data *d, uint16_t code, int value, bool sync) {
  *     time and delays every other interrupt by up to a byte time.
  *
  * Sending (host -> device) is done by the CPU in both cases. It is only needed for commands: at
- * start-up, after a restart and when the pad is switched on or off.
+ * start-up, after a restart and when the pad is switched on or off. With PIO it holds off only the
+ * other threads, not interrupts (see TP_WRITE_LOCK).
  */
 
 #ifdef TPAD_HOST_TEST
@@ -564,14 +565,30 @@ out:
 
 #endif /* TPAD_USE_PIO */
 
+/*
+ * What tp_write holds off while it follows the device's clock. With the PIO receiver the CPU waits
+ * for the clock edges only while sending (a command now and then). There only the other threads are
+ * held off (scheduler lock): interrupts stay on, so a second PS/2 device that is read bit by bit in
+ * its interrupt (the TrackPoint, ps2_gpio) does not lose bits while the pad is (re)started. An
+ * interrupt delays the write by a few microseconds; the pad accepts the data bit anywhere in the
+ * ~40 us low half of its clock. The polled build keeps interrupts locked (its reads need that too).
+ */
+#if TPAD_USE_PIO
+#define TP_WRITE_LOCK() (k_sched_lock(), 0U)
+#define TP_WRITE_UNLOCK(key) ((void)(key), k_sched_unlock())
+#else
+#define TP_WRITE_LOCK() irq_lock()
+#define TP_WRITE_UNLOCK(key) irq_unlock(key)
+#endif
+
 /* host -> device byte (request-to-send, then the device clocks the byte in) */
 static int tp_write(const struct tpad_data *d, uint8_t byte) {
     /* The receiver must not take the device's clock pulses for a frame. */
     tpad_rx_stop(d);
 
-    /* Interrupts are locked only for the short request-to-send, and again from the first
-     * device clock on. The wait for that first clock (up to 15 ms) runs with interrupts on. */
-    unsigned int key = irq_lock();
+    /* Locked (TP_WRITE_LOCK) only for the short request-to-send, and again from the first device
+     * clock on. The wait for that first clock (up to 15 ms) runs unlocked. */
+    unsigned int key = TP_WRITE_LOCK();
     uint32_t lock_t0 = k_cycle_get_32();
     bool locked = true;
     int ret = 0;
@@ -587,7 +604,7 @@ static int tp_write(const struct tpad_data *d, uint8_t byte) {
     k_busy_wait(10);
     pin_release(CLK(d)); /* the device now starts clocking */
     tpad_note_lock(lock_t0);
-    irq_unlock(key);
+    TP_WRITE_UNLOCK(key);
     locked = false;
 
     for (int i = 0; i < 8; i++) {
@@ -596,7 +613,7 @@ static int tp_write(const struct tpad_data *d, uint8_t byte) {
             goto out;
         }
         if (i == 0) {
-            key = irq_lock();
+            key = TP_WRITE_LOCK();
             lock_t0 = k_cycle_get_32(); /* the first clock is here: the rest must not be interrupted */
             locked = true;
         }
@@ -653,7 +670,7 @@ out:
     pin_release(CLK(d));
     if (locked) {
         tpad_note_lock(lock_t0);
-        irq_unlock(key);
+        TP_WRITE_UNLOCK(key);
     }
     tpad_rx_start(d); /* ready for the answer, which starts a while after the ACK bit */
     return ret;

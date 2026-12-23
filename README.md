@@ -179,7 +179,7 @@ start-up, about 2.5 s). If the pad does not take the off commands it is held in 
 ## Debugging
 
 The log shows the pad's own view (`TPAD: 2 fingers f1=… f2=… w=…`) and, in PTP mode, what is really sent
-(`TPAD: PTP sent count=2 [id0 down x,y] …`) plus, when all fingers are up, USB counters (frames sent, write errors, endpoint waits that timed out, motion frames dropped while the endpoint was busy, forced endpoint resets) and `queue-max` / `max-irq-lock` (the fullest the packet queue has been, the longest time interrupts were locked by the PS/2 transport in microseconds; with PIO only commands lock them) and, with PIO, how often the receiver had to be put back in step.
+(`TPAD: PTP sent count=2 [id0 down x,y] …`) plus, when all fingers are up, USB counters (frames sent, write errors, endpoint waits that timed out, motion frames dropped while the endpoint was busy, forced endpoint resets) and `queue-max` / `max-irq-lock` (the fullest the packet queue has been, the longest lock by the PS/2 transport in microseconds: with PIO only while a command is sent, and then only the other threads are held off, interrupts stay on, so the TrackPoint does not lose bits while the pad is started) and, with PIO, how often the receiver had to be put back in step.
 
 Reliability notes: the pad is started again and again until it answers (pauses grow to 10 s), so it may be plugged in after the adapter; if packets are lost the cursor does not jump; a lift made up by the driver (switching off, restart) is never taken for a tap. To see what the host
 receives on Linux:
